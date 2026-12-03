@@ -1,42 +1,30 @@
 """
-My Coding Harness - Python starter (Phase 0)
-============================================
-
-This file makes ONE call to an LLM and prints the answer. That's all.
-Your job over the day is to grow it into a full coding agent.
+My Coding Harness - Python (Phase 0 + Phase 1)
+==============================================
 
 Run it:
-    python main.py
+    python harness/main.py -p "your prompt"
 
-Before running, set three environment variables (or put them in a .env file
-in the folder you run from - see .env.example in the repo root):
+Settings (from environment variables or a .env file):
     LLM_BASE_URL   e.g. https://api.groq.com/openai/v1
     LLM_API_KEY    your key from the provider's website
     LLM_MODEL      a model name from the provider, e.g. openai/gpt-oss-120b
-
-Only the Python standard library is used, so there is nothing to install.
-(You may switch to the `requests` or `openai` package later if you prefer -
- but doing it by hand first teaches you what those libraries hide.)
 """
 
+import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
-#argparse reads -p from the command line.
-import argparse
-#time lets you wait before retrying a rate limit.
-import time
 
 
 def load_dotenv(path):
     """
     Tiny .env loader: reads KEY=VALUE lines into os.environ.
-
-    IMPORTANT: it never overwrites a variable that is already set. The test
-    runner sets LLM_BASE_URL etc. to point at a fake server, and your .env
-    must not override that.
+    It never overwrites a variable that is already set (the test runner
+    sets LLM_BASE_URL etc. to point at a fake server).
     """
     if not os.path.exists(path):
         return
@@ -46,17 +34,75 @@ def load_dotenv(path):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))  #if a variable is already set, it will not overwrite that variable
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
 
 class LLMError(Exception):
     """Raised for any problem when talking to the model."""
 
-def call_llm(base_url, api_key, model, messages):
+
+# ---------------------------------------------------------------------------
+# Tools (Phase 1)
+# ---------------------------------------------------------------------------
+
+# The "menu" we show the model: name, description and argument schema.
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file from the project and return its contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file, relative to the project folder",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    }
+]
+
+
+def read_file(path):
+    """Return the text of a file, or an error message (never crash)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        return f"Error: could not read {path}: {e}"
+
+
+# Maps a tool name to the real Python function.
+TOOL_FUNCTIONS = {"read_file": read_file}
+
+
+def execute_tool(name, arguments_json):
+    """Parse the arguments string, run the tool, and return its result as a string."""
+    try:
+        args = json.loads(arguments_json)
+        if name not in TOOL_FUNCTIONS:
+            return "Error: unknown tool " + name
+        return TOOL_FUNCTIONS[name](**args)
+    except (json.JSONDecodeError, TypeError) as e:
+        return f"Error: bad arguments for {name}: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Talking to the model (Phase 0)
+# ---------------------------------------------------------------------------
+
+def call_llm(base_url, api_key, model, messages, tools=None):
     url = base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": model,
         "messages": messages,
     }
+    if tools:
+        body["tools"] = tools
     payload = json.dumps(body).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -91,7 +137,6 @@ def main():
         print("Error: please set LLM_BASE_URL and LLM_MODEL (see .env.example).", file=sys.stderr)
         return 1
 
-    # Task 1: read the prompt from -p
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--prompt", required=True, help="the prompt to send")
     args = parser.parse_args()
@@ -101,15 +146,40 @@ def main():
     ]
 
     try:
-        data = call_llm(base_url, api_key, model, messages)
+        # First request: question + the tools menu
+        data = call_llm(base_url, api_key, model, messages, TOOLS)
+        message = data["choices"][0]["message"]
+
+        if message.get("tool_calls"):
+            # 1. Put the assistant's tool-call message into the history,
+            #    exactly as received (only role, content, tool_calls).
+            messages.append({
+                "role": message["role"],
+                "content": message.get("content"),
+                "tool_calls": message["tool_calls"],
+            })
+
+            # 2. Run each requested tool and add a "tool" message with the result.
+            for call in message["tool_calls"]:
+                name = call["function"]["name"]
+                arguments = call["function"]["arguments"]
+                print(f"  -> {name}({arguments})", file=sys.stderr)
+                result = execute_tool(name, arguments)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": result,
+                })
+
+            # 3. Second request: the model now sees the tool result.
+            data = call_llm(base_url, api_key, model, messages, TOOLS)
+            message = data["choices"][0]["message"]
     except LLMError as e:
         print("Error: " + str(e), file=sys.stderr)
         return 1
 
-    reply = data["choices"][0]["message"]["content"]
-    print(reply)
+    print(message.get("content") or "")
 
-    # Task 5: token usage goes to stderr
     usage = data.get("usage", {})
     print(
         f"[tokens: {usage.get('prompt_tokens', '?')} in, "
@@ -121,6 +191,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-
-#runs main() and uses its return value as the program's exit code 
-# 0 means success, 1 means error
